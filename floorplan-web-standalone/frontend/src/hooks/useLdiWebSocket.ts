@@ -1,0 +1,290 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { LdiMachine, ConnectionState, WsPayload } from '../types/ldi';
+
+export interface UseLdiWebSocketOptions {
+  wsUrl?: string;
+  snapshotUrl?: string;
+  maxBackoffMs?: number;
+  initialBackoffMs?: number;
+  enableHttpFallback?: boolean;
+}
+
+export interface UseLdiWebSocketResult {
+  machines: Record<string, LdiMachine>;
+  machineList: LdiMachine[];
+  connectionState: ConnectionState;
+  lastSeen: Date | null;
+  retryCount: number;
+  activeAlarms: LdiMachine[];
+  reconnect: () => void;
+  refreshSnapshot: () => Promise<void>;
+}
+
+const DEFAULT_LDI_IDS = [
+  'LDI-01', 'LDI-02', 'LDI-03', 'LDI-04', 'LDI-05',
+];
+
+function createInitialMachineMap(): Record<string, LdiMachine> {
+  const map: Record<string, LdiMachine> = {};
+  for (const id of DEFAULT_LDI_IDS) {
+    map[id] = {
+      eqp_id: id,
+      status: 0,
+      temperature: null,
+      humidity: null,
+      resist_dosage: null,
+      scan_speed: null,
+      air_vacuum: null,
+      thickness: null,
+      board_no: null,
+      total_board: null,
+      total_time: null,
+      mo: null,
+      fpn: null,
+      layer_name: null,
+      last_seen: null,
+    };
+  }
+  return map;
+}
+
+export function useLdiWebSocket(options: UseLdiWebSocketOptions = {}): UseLdiWebSocketResult {
+  const {
+    wsUrl,
+    snapshotUrl = '/api/snapshot',
+    maxBackoffMs = 30000,
+    initialBackoffMs = 1000,
+    enableHttpFallback = true,
+  } = options;
+
+  const [machines, setMachines] = useState<Record<string, LdiMachine>>(createInitialMachineMap);
+  const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
+  const [lastSeen, setLastSeen] = useState<Date | null>(null);
+  const [retryCount, setRetryCount] = useState<number>(0);
+
+  const socketRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<NodeJS.Timeout | number | null>(null);
+  const fallbackPollTimerRef = useRef<NodeJS.Timeout | number | null>(null);
+  const retryCountRef = useRef<number>(0);
+  const isUnmountedRef = useRef<boolean>(false);
+
+  // Update machines dictionary safely with dirty/diff check to avoid unnecessary React re-renders
+  const updateMachines = useCallback((payload: any) => {
+    if (!payload) return;
+
+    let items: LdiMachine[] = [];
+    if (Array.isArray(payload)) {
+      items = payload;
+    } else if (Array.isArray(payload.list)) {
+      items = payload.list;
+    } else if (payload.machines && typeof payload.machines === 'object') {
+      items = Object.values(payload.machines);
+    }
+
+    if (items.length === 0) return;
+
+    setMachines((prev) => {
+      let hasChanges = false;
+      const next = { ...prev };
+
+      for (const item of items) {
+        if (!item || !item.eqp_id) continue;
+        const current = prev[item.eqp_id];
+
+        if (!current) {
+          next[item.eqp_id] = { ...item };
+          hasChanges = true;
+          continue;
+        }
+
+        // Fast dirty check: status, process_type, last_seen, and dynamic metrics
+        let itemChanged = false;
+        if (
+          current.status !== item.status ||
+          current.last_seen !== item.last_seen ||
+          current.process_type !== item.process_type
+        ) {
+          itemChanged = true;
+        } else {
+          for (const key of Object.keys(item)) {
+            if ((current as any)[key] !== (item as any)[key]) {
+              itemChanged = true;
+              break;
+            }
+          }
+        }
+
+        if (itemChanged) {
+          next[item.eqp_id] = { ...item };
+          hasChanges = true;
+        }
+      }
+
+      // If no machine changed, preserve previous state reference (bail out React re-render)
+      return hasChanges ? next : prev;
+    });
+    setLastSeen(new Date());
+  }, []);
+
+  // Fetch REST snapshot
+  const refreshSnapshot = useCallback(async () => {
+    try {
+      const res = await fetch(snapshotUrl);
+      if (res.ok) {
+        const data: WsPayload = await res.json();
+        if (!isUnmountedRef.current) {
+          updateMachines(data);
+        }
+      }
+    } catch {
+      // Ignore network errors on snapshot
+    }
+  }, [snapshotUrl, updateMachines]);
+
+  // Determine WebSocket URL
+  const resolveWsUrl = useCallback(() => {
+    if (wsUrl) return wsUrl;
+    if (typeof window !== 'undefined') {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${protocol}//${window.location.host}/ws/ldi`;
+    }
+    return 'ws://localhost:8000/ws/ldi';
+  }, [wsUrl]);
+
+  // Connect WebSocket
+  const connectWs = useCallback(() => {
+    if (isUnmountedRef.current) return;
+
+    if (socketRef.current) {
+      try {
+        socketRef.current.close();
+      } catch {
+        // ignore
+      }
+      socketRef.current = null;
+    }
+
+    const targetUrl = resolveWsUrl();
+    try {
+      const ws = new WebSocket(targetUrl);
+      socketRef.current = ws;
+
+      ws.onopen = () => {
+        if (isUnmountedRef.current) return;
+        setConnectionState('connected');
+        setRetryCount(0);
+        retryCountRef.current = 0;
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current as any);
+          reconnectTimerRef.current = null;
+        }
+      };
+
+      ws.onmessage = (event: MessageEvent) => {
+        if (isUnmountedRef.current) return;
+        try {
+          const data: WsPayload = JSON.parse(event.data);
+          updateMachines(data);
+        } catch {
+          // invalid JSON ignored
+        }
+      };
+
+      ws.onerror = () => {
+        if (isUnmountedRef.current) return;
+        // error event triggers onclose
+      };
+
+      ws.onclose = () => {
+        if (isUnmountedRef.current) return;
+        setConnectionState('reconnecting');
+        socketRef.current = null;
+
+        // Exponential backoff: initial * 2^attempts up to max
+        const attempts = retryCountRef.current;
+        const delay = Math.min(initialBackoffMs * Math.pow(2, attempts), maxBackoffMs);
+        retryCountRef.current = attempts + 1;
+        setRetryCount(retryCountRef.current);
+
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current as any);
+        }
+        reconnectTimerRef.current = setTimeout(() => {
+          connectWs();
+        }, delay);
+      };
+    } catch {
+      if (isUnmountedRef.current) return;
+      setConnectionState('reconnecting');
+      const attempts = retryCountRef.current;
+      const delay = Math.min(initialBackoffMs * Math.pow(2, attempts), maxBackoffMs);
+      retryCountRef.current = attempts + 1;
+      setRetryCount(retryCountRef.current);
+
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current as any);
+      }
+      reconnectTimerRef.current = setTimeout(() => {
+        connectWs();
+      }, delay);
+    }
+  }, [resolveWsUrl, initialBackoffMs, maxBackoffMs, updateMachines]);
+
+  const connectionStateRef = useRef<ConnectionState>(connectionState);
+  useEffect(() => {
+    connectionStateRef.current = connectionState;
+  }, [connectionState]);
+
+  // Initial mount: load snapshot & connect WS
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    refreshSnapshot();
+    connectWs();
+
+    // Fallback polling if WS disconnected
+    if (enableHttpFallback) {
+      fallbackPollTimerRef.current = setInterval(() => {
+        if (connectionStateRef.current !== 'connected') {
+          refreshSnapshot();
+        }
+      }, 5000);
+    }
+
+    return () => {
+      isUnmountedRef.current = true;
+      if (socketRef.current) {
+        socketRef.current.close();
+        socketRef.current = null;
+      }
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current as any);
+        reconnectTimerRef.current = null;
+      }
+      if (fallbackPollTimerRef.current) {
+        clearInterval(fallbackPollTimerRef.current as any);
+        fallbackPollTimerRef.current = null;
+      }
+    };
+  }, [connectWs, refreshSnapshot, enableHttpFallback]);
+
+  const reconnect = useCallback(() => {
+    retryCountRef.current = 0;
+    setRetryCount(0);
+    setConnectionState('connecting');
+    connectWs();
+  }, [connectWs]);
+
+  const machineList = Object.values(machines);
+  const activeAlarms = machineList.filter((m) => m.status === 3);
+
+  return {
+    machines,
+    machineList,
+    connectionState,
+    lastSeen,
+    retryCount,
+    activeAlarms,
+    reconnect,
+    refreshSnapshot,
+  };
+}

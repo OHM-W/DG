@@ -1,0 +1,33 @@
+# Environment variables (keep .env.example)
+.env
+.env.local
+.env.*.local
+
+# Database backups & large data files
+EAP_backup/
+postgres/EAP_backup.*
+*.dump
+data/*.csv
+
+# Large archives & manuals
+*.zip
+*.pdf
+
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.log
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

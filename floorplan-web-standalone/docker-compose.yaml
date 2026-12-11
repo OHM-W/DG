@@ -1,0 +1,43 @@
+name: dg
+
+services:
+  floorplan-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    pull_policy: build
+    container_name: dg-floorplan-web
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8085}:80"
+    environment:
+      - NODE_ENV=production
+      # Primary Telemetry Connection (TimescaleDB / PostgreSQL)
+      - PGHOST=${PGHOST:-timescaledb555}
+      - PGPORT=${PGPORT:-5432}
+      - PGDATABASE=${PGDATABASE:-view_only_db}
+      - PGUSER=${PGUSER:-postgres}
+      - PGPASSWORD=${PGPASSWORD:-admin1234}
+      # Multi-DB Passwords & Overrides (matches databases.json)
+      - DRILL_DB_HOST=${DRILL_DB_HOST:-timescaledb555}
+      - DRILL_DB_PORT=${DRILL_DB_PORT:-5432}
+      - DRILL_DB_PASSWORD=${DRILL_DB_PASSWORD:-admin1234}
+      # Telemetry Polling Parameters
+      - BROADCAST_INTERVAL_MS=${BROADCAST_INTERVAL_MS:-5000}
+      - STALENESS_THRESHOLD_MINUTES=${STALENESS_THRESHOLD_MINUTES:-15}
+    volumes:
+      # Persists custom machine layout and database configurations
+      - ./backend/data:/app/data
+    networks:
+      - ims-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:80/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+networks:
+  ims-internal:
+    external: true
+    name: dg_ims-internal
